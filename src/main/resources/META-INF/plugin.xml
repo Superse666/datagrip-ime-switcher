@@ -1,0 +1,38 @@
+<idea-plugin>
+    <id>com.zcode.ime-switcher</id>
+    <name>IME Auto Switcher</name>
+    <vendor>zcode</vendor>
+    <description><![CDATA[
+        Automatically switches the input method (IME) while typing SQL in DataGrip.<br>
+        Cursor enters a string literal ('...'), line comment (--) or block comment (/* */) → switches to Chinese (Microsoft Pinyin).<br>
+        Cursor leaves those zones → switches to English (US keyboard).<br>
+        Also provides a status-bar indicator and a toggle action (default Alt+Shift+I).
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <applicationService
+                serviceImplementation="com.zcode.imeswitcher.ImeSettings"/>
+        <statusBarWidgetFactory
+                id="ZcodeImeWidget"
+                implementation="com.zcode.imeswitcher.ImeWidgetFactory"
+                order="after encodingWidget"/>
+        <applicationConfigurable
+                parentId="other"
+                id="com.zcode.imeswitcher.settings"
+                displayName="IME Auto Switcher"
+                instance="com.zcode.imeswitcher.ImeSettingsConfigurable"/>
+        <postStartupActivity
+                implementation="com.zcode.imeswitcher.ImeStartupActivity"/>
+    </extensions>
+
+    <actions>
+        <action id="ZcodeToggleIme"
+                class="com.zcode.imeswitcher.ToggleImeAction"
+                text="Toggle Chinese/English IME"
+                description="Switch between Chinese (Microsoft Pinyin) and English (US keyboard)">
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift I"/>
+        </action>
+    </actions>
+</idea-plugin>

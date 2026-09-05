@@ -1,0 +1,18 @@
+# IDE / Gradle
+.gradle/
+build/
+.intellijPlatform/
+!gradle/wrapper/gradle-wrapper.jar
+
+# IntelliJ
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# OS
+.DS_Store
+Thumbs.db
+
+# 本机个人配置(本地 IDE 路径等)
+local.properties
