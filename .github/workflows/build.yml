@@ -3,8 +3,10 @@ name: Build Plugin
 on:
   # 手动触发
   workflow_dispatch:
-  # 推送 v* 标签时构建并发布 Release
+  # 推送到 main 或打 v* 标签时构建
   push:
+    branches:
+      - main
     tags:
       - "v*"
 
