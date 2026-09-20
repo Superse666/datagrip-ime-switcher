@@ -1,57 +1,71 @@
 package com.zcode.imeswitcher
 
 import com.intellij.openapi.editor.Editor
-import com.intellij.openapi.editor.ex.EditorEx
 
 /**
- * 判断光标位置是否处于"应使用中文"的区域:
- * - 字符串字面量内部(单引号/双引号等,闭引号处视为已离开)
- * - 行注释内部("--" 开头的注释,行尾仍视为注释内)
- * - 块注释内部(斜杠星开头、星斜杠结尾的注释,结束符之后视为已离开)
+ * 判断光标是否处于"应使用中文"的区域(字符串 / 行注释 / 块注释)。
  *
- * 基于语法高亮的 token 判断,不依赖具体 SQL 方言的 PSI,适用于
- * SQL 编辑器、数据库控制台以及其他任何文件的编辑器。
+ * 直接读取文档文本做判断,不依赖语法高亮 token——高亮是异步的,
+ * 敲下开引号的瞬间 token 还没更新,会慢一个字符才识别到,因此弃用旧方案。
+ * 文本读取与输入同步,可在光标事件里立即得到准确结果。
  */
 object SqlZoneAnalyzer {
 
+    /** 块注释向前查找的上限(字符数),避免超大文件全量扫描 */
+    private const val BLOCK_SCAN_CAP = 200_000
+
+    private fun isAsciiLetter(c: Char): Boolean =
+        (c in 'a'..'z') || (c in 'A'..'Z')
+
     fun inChineseZone(editor: Editor, offset: Int, settings: ImeSettings): Boolean {
         if (!settings.enabled) return false
-        val ex = editor as? EditorEx ?: return false
-        val doc = ex.document
+        val doc = editor.document
         if (offset <= 0 || offset > doc.textLength) return false
+        val text = doc.charsSequence
 
-        val iterator = try {
-            ex.highlighter.createIterator(offset - 1)
-        } catch (t: Throwable) {
-            return false
+        // ---------- 1. 本行扫描:字符串 / "--" 行注释 ----------
+        var lineStart = offset - 1
+        while (lineStart > 0 && text[lineStart - 1] != '\n') lineStart--
+
+        var inString = false
+        var i = lineStart
+        while (i < offset) {
+            val c = text[i]
+            if (c == '\'') {
+                // '' 表示字符串内部的转义单引号,不改变状态
+                if (inString && i + 1 < offset && text[i + 1] == '\'') {
+                    i += 2
+                    continue
+                }
+                // 拼音分音标守卫:字符串内"字母'字母"(如 xue's)是输入法组合串的
+                // 音节分隔符,不是 SQL 引号——忽略它,否则打拼音会被误判出区
+                if (inString && i > lineStart && isAsciiLetter(text[i - 1]) &&
+                    i + 1 < offset && isAsciiLetter(text[i + 1])
+                ) {
+                    i++
+                    continue
+                }
+                inString = !inString
+            } else if (!inString && c == '-' && i + 1 < offset && text[i + 1] == '-') {
+                // 光标位于 "--" 之后 → 行注释内
+                return settings.enableLineComment
+            }
+            i++
         }
-        val tokenType = iterator.tokenType?.toString()?.uppercase() ?: return false
-        val start = iterator.start
-        val end = iterator.end
-        // token 必须覆盖光标左侧字符
-        if (offset - 1 < start || offset - 1 >= end) return false
+        // 光标左侧未闭合的引号 → 字符串内(刚敲下开引号时立即命中)
+        if (inString) return settings.enableString
 
-        // token 文本前缀,用于个别方言 token 命名不规范时的兜底判断
-        val tokenText = try {
-            val prefixLen = minOf(2, end - start, doc.textLength - start)
-            if (prefixLen > 0) doc.charsSequence.subSequence(start, start + prefixLen).toString() else ""
-        } catch (t: Throwable) {
-            ""
+        // ---------- 2. 块注释:从光标处向前找最近的定界符 ----------
+        // 注意方向:窗口 (text[j-1], text[j]) 在文本里是"先 text[j-1] 后 text[j]",
+        // 因此 "*/" 是 (text[j-1]=='*' && text[j]=='/'),"/*" 是 (text[j-1]=='/' && text[j]=='*')。
+        if (!settings.enableBlockComment) return false
+        var j = offset - 1
+        val lower = maxOf(1, offset - BLOCK_SCAN_CAP)
+        while (j >= lower) {
+            if (text[j - 1] == '*' && text[j] == '/') return false  // 最近的定界符是 */ → 在块注释外
+            if (text[j - 1] == '/' && text[j] == '*') return true   // 最近的定界符是 /* → 在块注释内
+            j--
         }
-
-        val isString = settings.enableString && tokenType.contains("STRING")
-        val isBlockComment = settings.enableBlockComment &&
-                (tokenType.contains("BLOCK_COMMENT") || tokenType.startsWith("/*"))
-        val isLineComment = settings.enableLineComment &&
-                (tokenType.contains("LINE_COMMENT") ||
-                        (tokenType.contains("COMMENT") && !isBlockComment) ||
-                        tokenType.startsWith("--"))
-
-        return when {
-            isBlockComment -> start < offset && offset < end
-            isLineComment -> start < offset && offset <= end
-            isString -> start < offset && offset < end
-            else -> false
-        }
+        return false
     }
 }

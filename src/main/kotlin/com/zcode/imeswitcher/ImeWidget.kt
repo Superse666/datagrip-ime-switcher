@@ -56,7 +56,7 @@ class ImeWidget(project: Project) : StatusBarWidget, StatusBarWidget.TextPresent
     private fun refresh() {
         val text = when (WinIme.queryState()) {
             ImeState.CHINESE -> "中"
-            ImeState.ENGLISH -> "EN"
+            ImeState.ENGLISH -> "英"
             ImeState.UNKNOWN -> "--"
         }
         if (text != currentText) {
