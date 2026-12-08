@@ -1,5 +1,6 @@
 # IDE / Gradle
 .gradle/
+.kotlin/
 build/
 .intellijPlatform/
 !gradle/wrapper/gradle-wrapper.jar

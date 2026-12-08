@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "com.zcode"
-version = "1.1.1"
+version = "1.2.0"
 
 // 本机装有 DataGrip 时通过 -PidePath=... 或 gradle.properties 指定本地实例;
 // 未指定时回退为远程 IntelliJ IDEA Community 2026.2 作为编译平台(用于 CI / 其他机器)。
@@ -30,6 +30,8 @@ repositories {
 }
 
 dependencies {
+    testImplementation(kotlin("test-junit"))
+
     intellijPlatform {
         val localIde = idePath?.let { file(it) }?.takeIf { it.exists() }
         if (localIde != null) {
@@ -52,7 +54,7 @@ intellijPlatform {
         version = project.version.toString()
         ideaVersion {
             sinceBuild = "262"
-            untilBuild = provider { "262.*" }
+            untilBuild = provider { null }
         }
     }
     pluginVerification {

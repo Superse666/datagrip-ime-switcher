@@ -1,5 +1,6 @@
 package com.zcode.imeswitcher
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.Logger
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -8,45 +9,73 @@ import java.lang.foreign.MemorySegment
 import java.lang.foreign.SymbolLookup
 import java.lang.foreign.ValueLayout
 import java.lang.invoke.MethodHandle
-
-enum class ImeState { CHINESE, ENGLISH, UNKNOWN }
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 微软拼音"中/英"模式控制(最终架构)。
+ * 输入法当前中英状态枚举。
+ */
+enum class ImeState {
+    CHINESE,
+    ENGLISH,
+    UNKNOWN
+}
+
+/**
+ * Windows 微软拼音（TSF / IMM32）“中/英”模式控制器。
  *
- * 十轮实测得出的机制结论:
- * 1. **从不切换 Windows 键盘布局**;
- * 2. WM_IME_CONTROL/ImmSetConversionStatus 的**写入**在 Win11 微软拼音(TSF)上无效;
- * 3. WM_IME_CONTROL 的**读取是真实的**(能跟随用户手动切换与打字状态);
- * 4. **唯一可靠的切换方式 = 模拟用户自己的中英切换键**。不同机器可能配置为
- *    Shift 或 Ctrl+Space,插件自动校准:先试 Shift,无效再试 Ctrl+Space,
- *    记住本机有效的那个(内存中,每次启动重新校准);
- * 5. 拼音组合期间(GCS_COMPSTR 有内容)禁止一切动作,避免打断输入;
- * 6. 用户按着修饰键(选区/快捷键)时不插入模拟按键。
+ * 核心设计原则：
+ * 1. 从不切换 Windows 键盘布局，全程保持在微软拼音布局（0x0804）内部切换中/英模式；
+ * 2. Win11 微软拼音（TSF）忽略旧式 IMM32/WM_IME_CONTROL 写入，但读取通道真实可靠，
+ *    因此通过模拟用户配置的中英切换键（Ctrl+Space 或 Shift）并以真实回读结果校验校准；
+ * 3. 所有含等待延迟的按键模拟均投递到有界单线程 `ThreadPoolExecutor` 后台执行，
+ *    并用最新意图合并（Latest-Wins Coalescing）消除连续光标移动的排队抖动，绝不阻塞 Swing EDT；
+ * 4. 拼音组词期间（`GCS_COMPSTR` 非空）或用户按住物理修饰键时严禁注入按键。
  */
 object WinIme {
 
     private val LOG = Logger.getInstance("IME-SWITCHER")
 
-    private const val WM_IME_CONTROL = 0x283
-    private const val IMC_GETCONVERSIONMODE = 0x1
-    private const val IME_CMODE_NATIVE = 0x1
-    private const val SMTO_ABORTIFHUNG = 0x2
-    private const val READ_TIMEOUT_MS = 200
+    private const val WM_IME_CONTROL: Int = 0x283
+    private const val IMC_GETCONVERSIONMODE: Int = 0x1
+    private const val IME_CMODE_NATIVE: Int = 0x1
+    private const val SMTO_ABORTIFHUNG: Int = 0x2
+    private const val READ_TIMEOUT_MS: Int = 50
+    private const val GCS_COMPSTR: Int = 0x0008
 
-    private const val VK_SHIFT = 0x10
-    private const val VK_CONTROL = 0x11
-    private const val VK_MENU = 0x12
-    private const val VK_SPACE = 0x20
-    private const val KEYEVENTF_KEYUP = 0x2
+    private const val VK_SHIFT: Int = 0x10
+    private const val VK_CONTROL: Int = 0x11
+    private const val VK_MENU: Int = 0x12
+    private const val VK_SPACE: Int = 0x20
+    private const val KEYEVENTF_KEYUP: Int = 0x2
+    private const val ASYNC_KEY_DOWN_MASK: Int = 0x8000
 
-    private const val LANG_ZH_CN = 0x0804L
+    private const val LANG_ZH_CN: Long = 0x0804L
+    private const val LOW_WORD_MASK: Long = 0xFFFFL
 
-    private const val TOGGLE_ROUNDS = 2
+    private const val TOGGLE_ROUNDS: Int = 2
+    private const val KEY_STEP_SLEEP_MS: Long = 15L
+    private const val VERIFY_READ_DELAY_MS: Long = 55L
+    private const val WORKER_QUEUE_CAPACITY: Int = 4
 
-    /** 自动校准出的本机有效切换键;"SHIFT" | "CTRL_SPACE",null=未校准 */
+    private const val INTENT_NONE: Int = 0
+    private const val INTENT_CHINESE: Int = 1
+    private const val INTENT_ENGLISH: Int = 2
+    private const val INTENT_TOGGLE: Int = 3
+
+    /** 自动校准出的本机有效切换键；"CTRL_SPACE" | "SHIFT"，null 表示尚未完成校准 */
     @Volatile
     private var workingToggleKey: String? = null
+
+    private val pendingIntent = AtomicInteger(INTENT_NONE)
+    private val stateListeners = CopyOnWriteArrayList<(ImeState) -> Unit>()
+
+    @Volatile
+    private var workerPool: ThreadPoolExecutor? = null
 
     private class Natives {
         private val linker = Linker.nativeLinker()
@@ -63,95 +92,115 @@ object WinIme {
             try {
                 linker.downcallHandle(lookupLib(lib).find(name).orElseThrow(), desc)
             } catch (t: Throwable) {
-                LOG.info("FFI 绑定失败(该通道将不可用): $lib!$name")
+                LOG.info("FFI 绑定失败（该通道将降级停用）: $lib!$name (${t.message})")
                 null
             }
 
-        // ---- user32 ----
         val getForegroundWindow: MethodHandle =
             bind("user32", "GetForegroundWindow", FunctionDescriptor.of(ValueLayout.ADDRESS))
 
         val getWindowThreadProcessId: MethodHandle =
             bind(
-                "user32", "GetWindowThreadProcessId",
+                "user32",
+                "GetWindowThreadProcessId",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
             )
 
         val getKeyboardLayout: MethodHandle =
             bind(
-                "user32", "GetKeyboardLayout",
+                "user32",
+                "GetKeyboardLayout",
                 FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT)
             )
 
         val sendMessageTimeout: MethodHandle =
             bind(
-                "user32", "SendMessageTimeoutW",
+                "user32",
+                "SendMessageTimeoutW",
                 FunctionDescriptor.of(
-                    ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
-                    ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS
+                    ValueLayout.JAVA_LONG,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_LONG,
+                    ValueLayout.JAVA_LONG,
+                    ValueLayout.JAVA_LONG,
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS
                 )
             )
 
         val keybdEvent: MethodHandle =
             bind(
-                "user32", "keybd_event",
+                "user32",
+                "keybd_event",
                 FunctionDescriptor.ofVoid(
-                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS
                 )
             )
 
         val getAsyncKeyState: MethodHandle =
             bind(
-                "user32", "GetAsyncKeyState",
+                "user32",
+                "GetAsyncKeyState",
                 FunctionDescriptor.of(ValueLayout.JAVA_SHORT, ValueLayout.JAVA_INT)
             )
 
-        // ---- imm32(读取兜底) ----
         val immGetDefaultImeWnd: MethodHandle? =
             bindOrNull(
-                "imm32", "ImmGetDefaultIMEWnd",
+                "imm32",
+                "ImmGetDefaultIMEWnd",
                 FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS)
             )
 
         val immGetContext: MethodHandle? =
             bindOrNull(
-                "imm32", "ImmGetContext",
+                "imm32",
+                "ImmGetContext",
                 FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS)
             )
 
         val immReleaseContext: MethodHandle? =
             bindOrNull(
-                "imm32", "ImmReleaseContext",
+                "imm32",
+                "ImmReleaseContext",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
             )
 
         val immGetConversionStatus: MethodHandle? =
             bindOrNull(
-                "imm32", "ImmGetConversionStatus",
+                "imm32",
+                "ImmGetConversionStatus",
                 FunctionDescriptor.of(
-                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS
                 )
             )
 
-        /** 输入法开/关状态:用户用 Ctrl+Space 关闭输入法时为 0(此时=英文直输) */
         val immGetOpenStatus: MethodHandle? =
             bindOrNull(
-                "imm32", "ImmGetOpenStatus",
+                "imm32",
+                "ImmGetOpenStatus",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS)
             )
 
         val immGetCompositionStringW: MethodHandle? =
             bindOrNull(
-                "imm32", "ImmGetCompositionStringW",
+                "imm32",
+                "ImmGetCompositionStringW",
                 FunctionDescriptor.of(
-                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
-                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT
                 )
             )
 
-        // ---- kernel32 ----
         val getCurrentProcessId: MethodHandle =
             bind("kernel32", "GetCurrentProcessId", FunctionDescriptor.of(ValueLayout.JAVA_INT))
     }
@@ -160,59 +209,146 @@ object WinIme {
     private var natives: Natives? = null
 
     @Volatile
-    private var initAttempted = false
+    private var initAttempted: Boolean = false
 
+    /**
+     * 初始化 Win32 FFI 句柄（非 Windows 环境自动安全降级）。
+     */
     fun init() {
-        if (initAttempted) return
+        if (initAttempted) {
+            return
+        }
         synchronized(this) {
-            if (initAttempted) return
+            if (initAttempted) {
+                return
+            }
             initAttempted = true
+            if (!isWindowsOs()) {
+                natives = null
+                LOG.info("当前非 Windows 系统，WinIme 自动进入空操作降级模式")
+                return
+            }
             try {
                 natives = Natives()
-                LOG.info("WinIme 初始化完成(真实读取 + 自动校准切换键,不改键盘布局)")
+                LOG.info("WinIme Panama FFI 初始化完成")
             } catch (t: Throwable) {
                 natives = null
-                LOG.warn("WinIme 初始化失败,插件进入降级模式", t)
+                LOG.warn("WinIme 初始化失败，插件进入降级模式", t)
             }
         }
     }
 
-    /** 当前输入法状态(真实读取) */
+    /**
+     * 注册状态变化回调（回调在 Swing EDT 上触发）。
+     *
+     * @param listener 状态监听器
+     */
+    fun addStateListener(listener: (ImeState) -> Unit) {
+        stateListeners.addIfAbsent(listener)
+    }
+
+    /**
+     * 移除状态变化回调。
+     *
+     * @param listener 状态监听器
+     */
+    fun removeStateListener(listener: (ImeState) -> Unit) {
+        stateListeners.remove(listener)
+    }
+
+    /**
+     * 主动通知所有状态栏指示器刷新显示。
+     */
+    fun notifyStateRefresh() {
+        val executor = getOrCreateWorker()
+        executor.execute {
+            val current = queryState()
+            dispatchStateToListeners(current)
+        }
+    }
+
+    /**
+     * 重置自动校准缓存（切换键策略变更或用户点击“重新校准”时调用）。
+     */
+    fun resetCalibration() {
+        workingToggleKey = null
+        logDiagnostic("已重置切换键自动校准缓存")
+    }
+
+    /**
+     * 返回当前生效的切换键可读摘要，用于设置页诊断展示。
+     *
+     * @return 切换键摘要文本
+     */
+    fun activeToggleKeySummary(): String {
+        val mode = currentToggleKeyMode()
+        if (mode == ImeSettings.TOGGLE_MODE_CTRL_SPACE) {
+            return "固定 Ctrl+Space"
+        }
+        if (mode == ImeSettings.TOGGLE_MODE_SHIFT) {
+            return "固定 Shift"
+        }
+        val calibrated = workingToggleKey
+        return if (calibrated != null) "自动校准 ($calibrated)" else "自动校准 (待触发)"
+    }
+
+    /**
+     * 同步读取当前输入法状态（轻量无睡眠）。
+     *
+     * @return 当前 [ImeState]
+     */
     fun queryState(): ImeState {
         init()
         val n = natives ?: return ImeState.UNKNOWN
         return try {
             Arena.ofConfined().use { arena ->
                 val fg = foregroundIdeWindow(n, arena) ?: return ImeState.UNKNOWN
-                when (layoutOf(n, arena, fg)) {
-                    LANG_ZH_CN -> when (readNativeMode(n, arena, fg)) {
-                        false -> ImeState.ENGLISH
-                        else -> ImeState.CHINESE
-                    }
-                    else -> ImeState.UNKNOWN
+                if (layoutOf(n, fg) != LANG_ZH_CN) {
+                    return ImeState.UNKNOWN
+                }
+                when (readNativeMode(n, arena, fg)) {
+                    false -> ImeState.ENGLISH
+                    true -> ImeState.CHINESE
+                    null -> ImeState.UNKNOWN
                 }
             }
         } catch (t: Throwable) {
+            LOG.debug("queryState 异常", t)
             ImeState.UNKNOWN
         }
     }
 
-    /** 切到中文 */
-    fun ensureChinese() = setNativeMode(true)
-
-    /** 切到英文 */
-    fun ensureEnglish() = setNativeMode(false)
-
-    fun toggle() {
-        when (queryState()) {
-            ImeState.CHINESE -> ensureEnglish()
-            else -> ensureChinese()
-        }
+    /**
+     * 异步切换到中文模式（最新意图合并，不阻塞 EDT）。
+     *
+     * @param onComplete 可选的完成回调（在 EDT 执行）
+     */
+    fun ensureChineseAsync(onComplete: ((ImeState) -> Unit)? = null) {
+        submitIntent(INTENT_CHINESE, onComplete)
     }
 
     /**
-     * 输入法是否正处于拼音组合状态(候选词未上屏)。
-     * 组合期间禁止一切动作,否则会打断输入。
+     * 异步切换到英文模式（最新意图合并，不阻塞 EDT）。
+     *
+     * @param onComplete 可选的完成回调（在 EDT 执行）
+     */
+    fun ensureEnglishAsync(onComplete: ((ImeState) -> Unit)? = null) {
+        submitIntent(INTENT_ENGLISH, onComplete)
+    }
+
+    /**
+     * 异步中英互切（不阻塞 EDT）。
+     *
+     * @param onComplete 可选的完成回调（在 EDT 执行）
+     */
+    fun toggleAsync(onComplete: ((ImeState) -> Unit)? = null) {
+        submitIntent(INTENT_TOGGLE, onComplete)
+    }
+
+    /**
+     * 检测输入法是否正在进行拼音组合（候选词未上屏）。
+     *
+     * @return 正在组词返回 `true`
      */
     fun isComposing(): Boolean {
         init()
@@ -220,80 +356,184 @@ object WinIme {
         return try {
             Arena.ofConfined().use { arena ->
                 val fg = foregroundIdeWindow(n, arena) ?: return false
-                isComposingInternal(n, arena, fg)
+                isComposingInternal(n, fg)
             }
         } catch (t: Throwable) {
+            LOG.debug("isComposing 异常", t)
             false
         }
     }
 
-    // ---------- internals ----------
+    /**
+     * 插件动态卸载或应用退出时关闭后台线程。
+     */
+    fun shutdown() {
+        synchronized(this) {
+            pendingIntent.set(INTENT_NONE)
+            workerPool?.shutdownNow()
+            workerPool = null
+        }
+    }
 
-    private fun setNativeMode(native: Boolean) {
+    private fun submitIntent(intent: Int, onComplete: ((ImeState) -> Unit)?) {
+        pendingIntent.set(intent)
+        val executor = getOrCreateWorker()
+        executor.execute {
+            val action = pendingIntent.getAndSet(INTENT_NONE)
+            if (action != INTENT_NONE) {
+                when (action) {
+                    INTENT_CHINESE -> setNativeModeSync(true)
+                    INTENT_ENGLISH -> setNativeModeSync(false)
+                    INTENT_TOGGLE -> {
+                        val targetChinese = queryState() != ImeState.CHINESE
+                        setNativeModeSync(targetChinese)
+                    }
+                }
+            }
+            val finalState = queryState()
+            dispatchStateToListeners(finalState)
+            if (onComplete != null) {
+                invokeOnEdt { onComplete(finalState) }
+            }
+        }
+    }
+
+    private fun getOrCreateWorker(): ThreadPoolExecutor {
+        val existing = workerPool
+        if (existing != null && !existing.isShutdown) {
+            return existing
+        }
+        synchronized(this) {
+            val secondCheck = workerPool
+            if (secondCheck != null && !secondCheck.isShutdown) {
+                return secondCheck
+            }
+            val factory = ThreadFactory { runnable ->
+                Thread(runnable, "ImeSwitcher-Win32").apply {
+                    isDaemon = true
+                }
+            }
+            val created = ThreadPoolExecutor(
+                1,
+                1,
+                0L,
+                TimeUnit.MILLISECONDS,
+                ArrayBlockingQueue(WORKER_QUEUE_CAPACITY),
+                factory,
+                ThreadPoolExecutor.DiscardOldestPolicy()
+            )
+            workerPool = created
+            return created
+        }
+    }
+
+    private fun dispatchStateToListeners(state: ImeState) {
+        if (stateListeners.isEmpty()) {
+            return
+        }
+        invokeOnEdt {
+            for (listener in stateListeners) {
+                listener(state)
+            }
+        }
+    }
+
+    private fun invokeOnEdt(task: () -> Unit) {
+        val app = ApplicationManager.getApplication()
+        if (app != null) {
+            app.invokeLater(task)
+        }
+    }
+
+    private fun setNativeModeSync(native: Boolean) {
         init()
         val n = natives ?: return
         try {
             Arena.ofConfined().use { arena ->
                 val fg = foregroundIdeWindow(n, arena) ?: run {
-                    LOG.info("前台窗口不属于本 IDE,跳过")
+                    logDiagnostic("前台窗口不属于当前 IDE 进程，跳过切换")
                     return
                 }
-                if (layoutOf(n, arena, fg) != LANG_ZH_CN) {
-                    LOG.info("当前键盘布局不是微软拼音,按设定不改布局,跳过")
+                if (layoutOf(n, fg) != LANG_ZH_CN) {
+                    logDiagnostic("当前键盘布局不是中文(0x0804)，按设定不切换布局")
                     return
                 }
-                if (isComposingInternal(n, arena, fg)) {
-                    LOG.info("拼音组合进行中,跳过切换")
+                if (isComposingInternal(n, fg)) {
+                    logDiagnostic("拼音组合进行中，跳过本次切换")
                     return
                 }
                 var read = readNativeMode(n, arena, fg)
-                if (read == native) return
+                if (read == native) {
+                    return
+                }
 
                 val keys = orderedToggleKeys()
                 for (round in 1..TOGGLE_ROUNDS) {
                     for (key in keys) {
-                        if (modifiersConflict(n, arena, key)) {
-                            LOG.info("检测到修饰键按住,本次不模拟按键,等下次事件重试")
+                        // 若在重试间隙用户移动光标产生了相反的新意图，立即中止旧操作
+                        val newerIntent = pendingIntent.get()
+                        if ((native && newerIntent == INTENT_ENGLISH) || (!native && newerIntent == INTENT_CHINESE)) {
+                            logDiagnostic("检测到更新的反向切换意图，中止旧切换循环")
+                            return
+                        }
+                        if (modifiersConflict(n)) {
+                            logDiagnostic("检测到物理修饰键按住，跳过模拟按键")
                             return
                         }
                         pressToggle(n, key)
-                        Thread.sleep(60)
+                        Thread.sleep(VERIFY_READ_DELAY_MS)
                         read = readNativeMode(n, arena, fg)
-                        LOG.info(
-                            "setMode(${if (native) "中" else "英"}) 第${round}轮 [$key] 后读取: $read"
-                        )
+                        logDiagnostic("setMode(${if (native) "中" else "英"}) 第${round}轮 [$key] -> read=$read")
                         if (read == native) {
-                            workingToggleKey = key
-                            LOG.info("切换成功,本机有效切换键 = $key")
+                            if (currentToggleKeyMode() == ImeSettings.TOGGLE_MODE_AUTO) {
+                                workingToggleKey = key
+                            }
                             return
                         }
                     }
                 }
                 LOG.warn(
-                    "模拟按键 ${TOGGLE_ROUNDS}轮(keys=$keys)后仍未达到目标模式(read=$read)。" +
-                            "请检查微软拼音 设置→按键配置 中“中英文切换键”的设置"
+                    "模拟按键 ${TOGGLE_ROUNDS} 轮(keys=$keys)后仍未切换到目标模式(read=$read)。" +
+                        "请检查微软拼音按键配置，或在插件设置中指定切换键。"
                 )
             }
+        } catch (ie: InterruptedException) {
+            Thread.currentThread().interrupt()
         } catch (t: Throwable) {
-            LOG.warn("setNativeMode 异常", t)
+            LOG.warn("setNativeModeSync 异常", t)
         }
     }
 
-    /** 校准顺序:用户已声明用 Ctrl+Space 切换,优先试它;Shift 作为后备 */
+    private fun currentToggleKeyMode(): String {
+        return try {
+            ImeSettings.getInstance().toggleKeyMode
+        } catch (t: Throwable) {
+            ImeSettings.TOGGLE_MODE_AUTO
+        }
+    }
+
     private fun orderedToggleKeys(): List<String> {
-        val working = workingToggleKey
-        return when {
-            working != null -> listOf(working)
-            else -> listOf("CTRL_SPACE", "SHIFT")
+        return when (currentToggleKeyMode()) {
+            ImeSettings.TOGGLE_MODE_CTRL_SPACE -> listOf(ImeSettings.TOGGLE_MODE_CTRL_SPACE)
+            ImeSettings.TOGGLE_MODE_SHIFT -> listOf(ImeSettings.TOGGLE_MODE_SHIFT)
+            else -> {
+                val calibrated = workingToggleKey
+                if (calibrated != null) {
+                    listOf(calibrated)
+                } else {
+                    listOf(ImeSettings.TOGGLE_MODE_CTRL_SPACE, ImeSettings.TOGGLE_MODE_SHIFT)
+                }
+            }
         }
     }
 
-    private fun modifiersConflict(n: Natives, arena: Arena, key: String): Boolean {
-        // 用户正按着任何修饰键时不插入模拟按键(选区/快捷键保护)
+    private fun modifiersConflict(n: Natives): Boolean {
         val getAsync = n.getAsyncKeyState
         for (vk in intArrayOf(VK_SHIFT, VK_CONTROL, VK_MENU)) {
             val st = getAsync.invoke(vk) as Short
-            if (st.toInt() and 0x8000 != 0) return true
+            if ((st.toInt() and ASYNC_KEY_DOWN_MASK) != 0) {
+                return true
+            }
         }
         return false
     }
@@ -301,47 +541,56 @@ object WinIme {
     private fun pressToggle(n: Natives, key: String) {
         val press = { vk: Int -> n.keybdEvent.invoke(vk, 0, 0, MemorySegment.NULL) }
         val release = { vk: Int -> n.keybdEvent.invoke(vk, 0, KEYEVENTF_KEYUP, MemorySegment.NULL) }
-        when (key) {
-            "CTRL_SPACE" -> {
-                press(VK_CONTROL); Thread.sleep(15)
-                press(VK_SPACE); Thread.sleep(15)
-                release(VK_SPACE); Thread.sleep(15)
-                release(VK_CONTROL)
-            }
-            else -> {
-                press(VK_SHIFT); Thread.sleep(15)
-                release(VK_SHIFT)
-            }
+        if (key == ImeSettings.TOGGLE_MODE_CTRL_SPACE) {
+            press(VK_CONTROL)
+            Thread.sleep(KEY_STEP_SLEEP_MS)
+            press(VK_SPACE)
+            Thread.sleep(KEY_STEP_SLEEP_MS)
+            release(VK_SPACE)
+            Thread.sleep(KEY_STEP_SLEEP_MS)
+            release(VK_CONTROL)
+        } else {
+            press(VK_SHIFT)
+            Thread.sleep(KEY_STEP_SLEEP_MS)
+            release(VK_SHIFT)
         }
     }
 
     private fun foregroundIdeWindow(n: Natives, arena: Arena): MemorySegment? {
         val fg = n.getForegroundWindow.invoke() as MemorySegment
-        if (fg.address() == 0L) return null
+        if (fg.address() == 0L) {
+            return null
+        }
         val pidBuf = arena.allocate(ValueLayout.JAVA_INT)
-        if (n.getWindowThreadProcessId.invoke(fg, pidBuf) as Int == 0) return null
-        if (pidBuf.get(ValueLayout.JAVA_INT, 0) != n.getCurrentProcessId.invoke() as Int) return null
+        if ((n.getWindowThreadProcessId.invoke(fg, pidBuf) as Int) == 0) {
+            return null
+        }
+        if (pidBuf.get(ValueLayout.JAVA_INT, 0) != (n.getCurrentProcessId.invoke() as Int)) {
+            return null
+        }
         return fg
     }
 
-    private fun layoutOf(n: Natives, arena: Arena, fg: MemorySegment): Long {
+    private fun layoutOf(n: Natives, fg: MemorySegment): Long {
         val threadId = n.getWindowThreadProcessId.invoke(fg, MemorySegment.NULL) as Int
-        if (threadId == 0) return 0L
+        if (threadId == 0) {
+            return 0L
+        }
         val hkl = n.getKeyboardLayout.invoke(threadId) as Long
-        return hkl and 0xFFFFL
+        return hkl and LOW_WORD_MASK
     }
 
-    private fun isComposingInternal(n: Natives, arena: Arena, fg: MemorySegment): Boolean {
+    private fun isComposingInternal(n: Natives, fg: MemorySegment): Boolean {
         val getCtx = n.immGetContext ?: return false
         val getComp = n.immGetCompositionStringW ?: return false
         val relCtx = n.immReleaseContext ?: return false
         return try {
             val himc = getCtx.invoke(fg) as MemorySegment
-            if (himc.address() == 0L) return false
+            if (himc.address() == 0L) {
+                return false
+            }
             try {
-                // GCS_COMPSTR = 0x0008。注意:无组合时该调用也可能返回 0,
-                // 因此只有 len > 0 才认定正在组词
-                val len = getComp.invoke(himc, 0x0008, MemorySegment.NULL, 0) as Int
+                val len = getComp.invoke(himc, GCS_COMPSTR, MemorySegment.NULL, 0) as Int
                 len > 0
             } finally {
                 relCtx.invoke(fg, himc)
@@ -351,11 +600,7 @@ object WinIme {
         }
     }
 
-    /** 读取微软拼音内部模式;读不到返回 null。主通道=消息,兜底=IMM32。
-     *  前置:先查输入法开/关状态——用户按 Ctrl+Space 关闭输入法时,无论
-     *  内部模式是什么,实际都是英文直输,必须先判这一层。 */
     private fun readNativeMode(n: Natives, arena: Arena, fg: MemorySegment): Boolean? {
-        // 第 0 层:输入法开/关状态(IMM32)
         val getCtx0 = n.immGetContext
         val getOpen = n.immGetOpenStatus
         val relCtx0 = n.immReleaseContext
@@ -365,13 +610,15 @@ object WinIme {
                 if (himc0.address() != 0L) {
                     try {
                         val open = getOpen.invoke(himc0) as Int
-                        if (open == 0) return false   // 输入法已关闭 → 英文直输
+                        if (open == 0) {
+                            return false
+                        }
                     } finally {
                         relCtx0.invoke(fg, himc0)
                     }
                 }
             } catch (t: Throwable) {
-                LOG.info("IMM32 开关状态读取异常: ${t.message}")
+                LOG.debug("IMM32 开关状态读取异常", t)
             }
         }
         try {
@@ -379,15 +626,20 @@ object WinIme {
             if (imeWnd != null && imeWnd.address() != 0L) {
                 val result = arena.allocate(ValueLayout.JAVA_INT)
                 val ok = n.sendMessageTimeout.invoke(
-                    imeWnd, WM_IME_CONTROL.toLong(), IMC_GETCONVERSIONMODE.toLong(), 0L,
-                    SMTO_ABORTIFHUNG, READ_TIMEOUT_MS, result
+                    imeWnd,
+                    WM_IME_CONTROL.toLong(),
+                    IMC_GETCONVERSIONMODE.toLong(),
+                    0L,
+                    SMTO_ABORTIFHUNG,
+                    READ_TIMEOUT_MS,
+                    result
                 ) as Long
                 if (ok != 0L) {
                     return (result.get(ValueLayout.JAVA_INT, 0) and IME_CMODE_NATIVE) != 0
                 }
             }
         } catch (t: Throwable) {
-            LOG.info("消息通道读取异常,尝试 IMM32: ${t.message}")
+            LOG.debug("消息通道读取异常，回退 IMM32", t)
         }
         val getCtx = n.immGetContext
         val getStatus = n.immGetConversionStatus
@@ -399,7 +651,7 @@ object WinIme {
                     try {
                         val conv = arena.allocate(ValueLayout.JAVA_INT)
                         val sent = arena.allocate(ValueLayout.JAVA_INT)
-                        if (getStatus.invoke(himc, conv, sent) as Int != 0) {
+                        if ((getStatus.invoke(himc, conv, sent) as Int) != 0) {
                             return (conv.get(ValueLayout.JAVA_INT, 0) and IME_CMODE_NATIVE) != 0
                         }
                     } finally {
@@ -407,9 +659,25 @@ object WinIme {
                     }
                 }
             } catch (t: Throwable) {
-                LOG.info("IMM32 读取异常: ${t.message}")
+                LOG.debug("IMM32 转换状态读取异常", t)
             }
         }
         return null
+    }
+
+    private fun isWindowsOs(): Boolean =
+        System.getProperty("os.name", "").lowercase().contains("win")
+
+    private fun logDiagnostic(message: String) {
+        val verbose = try {
+            ImeSettings.getInstance().verboseLogging
+        } catch (t: Throwable) {
+            false
+        }
+        if (verbose) {
+            LOG.info(message)
+        } else {
+            LOG.debug(message)
+        }
     }
 }

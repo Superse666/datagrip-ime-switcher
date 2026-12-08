@@ -1,180 +1,236 @@
 package com.zcode.imeswitcher
 
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.EDT
+import com.intellij.openapi.components.Service
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.event.CaretEvent
 import com.intellij.openapi.editor.event.CaretListener
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.startup.ProjectActivity
-import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.util.Alarm
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.lang.ref.WeakReference
 
 /**
- * 项目启动时安装光标监听:光标进入字符串/注释区域自动切中文,
- * 移出后自动切回英文。
+ * 项目启动活动：确保应用级输入法自动切换服务已安装（多项目共用同一监听实例，支持动态卸载）。
  */
 class ImeStartupActivity : ProjectActivity {
     override suspend fun execute(project: Project) {
         withContext(Dispatchers.EDT) {
-            AutoSwitchHandler.install(project)
+            ApplicationManager.getApplication()
+                .getService(ImeSwitchService::class.java)
+                .ensureInstalled()
         }
     }
 }
 
-object AutoSwitchHandler {
+/**
+ * 应用级输入法自动切换核心服务：
+ * - 单例安装全局 `CaretListener`，生命周期绑定于 [ImeSwitchService]（支持动态卸载与资源释放）；
+ * - 严格边沿触发：仅在“区外 → 区内”和“区内 → 区外”跨越边界时动作，区内与区外停留期间均尊重手动切换；
+ * - 离开中文区先取消旧任务并延迟复核，若短时间内重入中文区则立即取消切英文，避免打字抖动；
+ * - 支持忽略单行搜索/过滤输入框与非 SQL 文件过滤。
+ */
+@Service(Service.Level.APP)
+class ImeSwitchService : Disposable {
 
-    private val LOG = com.intellij.openapi.diagnostic.Logger.getInstance("IME-SWITCHER")
+    private val alarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
 
-    /**
-     * 切英文前的复核延迟(毫秒)。
-     * 打字(尤其是拼音组合输入)过程中,光标位置会出现瞬时性的"区外"误判,
-     * 立即切换会把正在输入的中文打断;因此切英文前先等一小段,再复核一次位置,
-     * 确认真的在区外才切。切中文不受此延迟影响,保持即时。
-     */
-    private const val ENGLISH_CHECK_DELAY_MS = 120
+    @Volatile
+    private var installed: Boolean = false
 
-    private const val DEBUG_EVENT_LIMIT = 200
-
-    /** 上一个焦点编辑器(弱引用,防泄漏),用于检测焦点编辑器切换 */
     private var lastEditorRef: WeakReference<Editor>? = null
-
-    /** 焦点编辑器上次是否处于中文区域 */
     private var lastInZone: Boolean = false
 
-    private var debugEventCount = 0
-
-    private var composeSkipCount = 0
-
-    private val alarm: Alarm by lazy {
-        Alarm(Alarm.ThreadToUse.SWING_THREAD, Disposer.newDisposable("IME-SWITCHER"))
-    }
-
     @Volatile
-    private var englishCheckPending = false
-
-    @Volatile
-    private var pendingProject: Project? = null
+    private var pendingCheckToken: Long = 0L
 
     @Volatile
     private var pendingEditorRef: WeakReference<Editor>? = null
 
-    fun install(project: Project) {
-        WinIme.init()
-        val s = ImeSettings.getInstance()
-        LOG.info(
-            "AutoSwitch 安装: enabled=${s.enabled}, string=${s.enableString}, " +
-                    "lineComment=${s.enableLineComment}, blockComment=${s.enableBlockComment}, " +
-                    "autoEnglishOutside=${s.autoEnglishOutside}"
-        )
-
-        // 只用光标事件作为唯一触发源:
-        // 打字会同时产生"文档变更"和"光标移动"两类事件,两路一起用会让同一次按键
-        // 在两个不同的偏移量上各判断一次,导致区域状态来回横跳。
-        val caretListener = object : CaretListener {
-            override fun caretAdded(event: CaretEvent) = handle(project, event.editor, "caret+")
-            override fun caretRemoved(event: CaretEvent) = handle(project, event.editor, "caret-")
-            override fun caretPositionChanged(event: CaretEvent) = handle(project, event.editor, "caret")
+    fun ensureInstalled() {
+        if (installed) {
+            return
         }
-        EditorFactory.getInstance().eventMulticaster.addCaretListener(caretListener, project)
+        synchronized(this) {
+            if (installed) {
+                return
+            }
+            installed = true
+            WinIme.init()
+            val s = ImeSettings.getInstance()
+            LOG.info(
+                "IME Auto Switcher 已安装: enabled=${s.enabled}, sqlOnly=${s.sqlFilesOnly}, " +
+                    "string=${s.enableString}, doubleQuote=${s.enableDoubleQuoteString}, " +
+                    "lineComment=${s.enableLineComment}, hashComment=${s.enableHashComment}, " +
+                    "blockComment=${s.enableBlockComment}, autoEnglish=${s.autoEnglishOutside}, " +
+                    "toggleKey=${s.toggleKeyMode}"
+            )
+
+            val caretListener = object : CaretListener {
+                override fun caretAdded(event: CaretEvent) = handleCaretEvent(event.editor, "caret+")
+                override fun caretRemoved(event: CaretEvent) = handleCaretEvent(event.editor, "caret-")
+                override fun caretPositionChanged(event: CaretEvent) = handleCaretEvent(event.editor, "caret")
+            }
+            EditorFactory.getInstance().eventMulticaster.addCaretListener(caretListener, this)
+        }
     }
 
-    private fun handle(project: Project, editor: Editor, source: String) {
+    private fun handleCaretEvent(editor: Editor, source: String) {
         val settings = ImeSettings.getInstance()
-        if (!settings.enabled) return
-        // 只响应本项目的编辑器,且输入焦点必须真的在它上面
-        if (editor.project !== project) return
-        if (!editor.contentComponent.hasFocus()) return
-
-        // 拼音组合进行中(候选词未上屏)→ 完全不干预:
-        // 组合串里会出现"xue's"这类分音标,任何区域判断都会误判,任何切换都会打断输入
+        if (!settings.enabled) {
+            return
+        }
+        if (editor.isDisposed || !editor.contentComponent.hasFocus()) {
+            return
+        }
+        // 忽略 Ctrl+F 搜索框、重命名框等单行输入组件
+        if (editor.isOneLineMode) {
+            return
+        }
+        if (settings.sqlFilesOnly && !isSqlDocument(editor)) {
+            return
+        }
+        // 拼音组合未上屏期间完全静默，防止打断选词或被 xue's 类分音标误导
         if (WinIme.isComposing()) {
-            if (composeSkipCount < 10) {
-                composeSkipCount++
-                LOG.info("拼音组合进行中,跳过本次处理($composeSkipCount)")
-            }
+            logVerbose(settings, "[$source] 拼音组合进行中，跳过本次事件")
             return
         }
 
         val caretModel = editor.caretModel
-        val offset = caretModel.offset
         val caretCount = caretModel.caretCount
-        val inZone = SqlZoneAnalyzer.inChineseZone(editor, offset, settings)
-
-        if (debugEventCount < DEBUG_EVENT_LIMIT) {
-            debugEventCount++
-            val snippet = try {
-                val doc = editor.document
-                val a = maxOf(0, offset - 12)
-                val b = minOf(doc.textLength, offset + 12)
-                doc.charsSequence.subSequence(a, b).toString().replace("\n", "⏎")
-            } catch (t: Throwable) {
-                "?"
-            }
-            LOG.info("事件#$debugEventCount [$source] carets=$caretCount offset=$offset inZone=$inZone 上下文«$snippet»")
-        }
-
-        // 多光标编辑时区域状态本就会来回变,直接暂停自动切换,避免疯狂抖动
         if (caretCount > 1) {
-            LOG.info("多光标(carets=$caretCount),暂停自动切换")
+            logVerbose(settings, "[$source] 多光标编辑(carets=$caretCount)，暂停自动切换")
             return
         }
 
-        // 焦点编辑器发生变化时重建基线:视为一次"进入",立即按当前区域状态切换
-        if (lastEditorRef?.get() !== editor) {
+        val offset = caretModel.offset
+        val inZone = SqlZoneAnalyzer.inChineseZone(editor, offset, settings)
+        val editorSwitched = lastEditorRef?.get() !== editor
+
+        logVerbose(
+            settings,
+            "[$source] offset=$offset inZone=$inZone lastInZone=$lastInZone switched=$editorSwitched"
+        )
+
+        if (editorSwitched) {
             lastEditorRef = WeakReference(editor)
-            lastInZone = !inZone
+            lastInZone = inZone
+            if (inZone) {
+                cancelPendingEnglishCheck()
+                WinIme.ensureChineseAsync()
+            } else if (settings.autoEnglishOutside) {
+                scheduleEnglishCheck(editor)
+            }
+            return
         }
 
         if (inZone) {
-            // 区内:只在"进入"的瞬间切一次中文;停留期间完全不干预,尊重手动切换
-            if (inZone != lastInZone) {
+            cancelPendingEnglishCheck()
+            if (!lastInZone) {
                 lastInZone = true
-                LOG.info("区域判定: 进入中文区(offset=$offset) → 立即切中文")
-                WinIme.ensureChinese()
+                logVerbose(settings, "进入中文区(offset=$offset) -> 异步切中文")
+                WinIme.ensureChineseAsync()
             }
-        } else {
-            // 区外:延迟复核后再切英文(避免打字过程中的瞬时误判打断中文输入)
+        } else if (lastInZone) {
+            // 严格边沿触发：仅在“区内 -> 区外”跨越瞬间调度复核切英文
             lastInZone = false
             if (settings.autoEnglishOutside) {
-                scheduleEnglishCheck(project, editor)
+                scheduleEnglishCheck(editor)
             }
         }
     }
 
-    private fun scheduleEnglishCheck(project: Project, editor: Editor) {
-        pendingProject = project
+    private fun scheduleEnglishCheck(editor: Editor) {
+        val token = ++pendingCheckToken
         pendingEditorRef = WeakReference(editor)
-        if (englishCheckPending) return
-        englishCheckPending = true
+        alarm.cancelAllRequests()
         alarm.addRequest({
-            englishCheckPending = false
-            val p = pendingProject ?: return@addRequest
-            val e = pendingEditorRef?.get() ?: return@addRequest
-            performEnglishCheck(p, e)
+            performEnglishCheck(token)
         }, ENGLISH_CHECK_DELAY_MS)
     }
 
-    private fun performEnglishCheck(project: Project, editor: Editor) {
-        val settings = ImeSettings.getInstance()
-        if (!settings.enabled || !settings.autoEnglishOutside) return
-        if (editor.project !== project) return
-        if (!editor.contentComponent.hasFocus()) return
-        // 复核时若已进入拼音组合,同样不打断
-        if (WinIme.isComposing()) {
-            LOG.info("区外复核时正在拼音组合,不切换")
+    private fun cancelPendingEnglishCheck() {
+        pendingCheckToken++
+        pendingEditorRef = null
+        alarm.cancelAllRequests()
+    }
+
+    private fun performEnglishCheck(expectedToken: Long) {
+        if (expectedToken != pendingCheckToken) {
             return
         }
+        val editor = pendingEditorRef?.get() ?: return
+        val settings = ImeSettings.getInstance()
+        if (!settings.enabled || !settings.autoEnglishOutside) {
+            return
+        }
+        if (editor.isDisposed || editor.isOneLineMode || !editor.contentComponent.hasFocus()) {
+            return
+        }
+        if (settings.sqlFilesOnly && !isSqlDocument(editor)) {
+            return
+        }
+        if (WinIme.isComposing()) {
+            logVerbose(settings, "区外延迟复核时正在拼音组合，保持现状")
+            return
+        }
+
         val offset = editor.caretModel.offset
         val stillOutside = !SqlZoneAnalyzer.inChineseZone(editor, offset, settings)
         if (stillOutside) {
-            LOG.info("区外复核通过(offset=$offset) → 切英文")
-            WinIme.ensureEnglish()
+            lastInZone = false
+            logVerbose(settings, "区外延迟复核通过(offset=$offset) -> 异步切英文")
+            WinIme.ensureEnglishAsync()
         } else {
-            LOG.info("区外为瞬时抖动,复核时已回到区内(offset=$offset),不切换")
+            lastInZone = true
+            logVerbose(settings, "区外延迟复核时光标已回到中文区(offset=$offset)，取消切英文")
         }
+    }
+
+    private fun isSqlDocument(editor: Editor): Boolean {
+        val vfile: VirtualFile = FileDocumentManager.getInstance().getFile(editor.document) ?: return false
+        val ext = vfile.extension?.lowercase()
+        if (ext != null && ext in SQL_EXTENSIONS) {
+            return true
+        }
+        val fileType = vfile.fileType
+        val defaultExt = fileType.defaultExtension.lowercase()
+        if (defaultExt in SQL_EXTENSIONS) {
+            return true
+        }
+        val typeName = fileType.name.lowercase()
+        return typeName.contains("sql")
+    }
+
+    private fun logVerbose(settings: ImeSettings, message: String) {
+        if (settings.verboseLogging) {
+            LOG.info(message)
+        } else {
+            LOG.debug(message)
+        }
+    }
+
+    override fun dispose() {
+        cancelPendingEnglishCheck()
+        lastEditorRef = null
+        installed = false
+        WinIme.shutdown()
+    }
+
+    companion object {
+        private val LOG = Logger.getInstance("IME-SWITCHER")
+        private const val ENGLISH_CHECK_DELAY_MS: Int = 120
+        private val SQL_EXTENSIONS: Set<String> = setOf(
+            "sql", "ddl", "dml", "psql", "pgsql", "mysql", "tsql", "plsql",
+            "pls", "pks", "pkb", "prc", "fnc", "trg", "vw", "cql", "hql"
+        )
     }
 }

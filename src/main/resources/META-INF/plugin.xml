@@ -1,13 +1,26 @@
-<idea-plugin>
+<idea-plugin require-restart="false">
     <id>com.zcode.ime-switcher</id>
     <name>IME Auto Switcher</name>
-    <vendor>zcode</vendor>
+    <vendor url="https://github.com/Superse666/datagrip-ime-switcher">zcode</vendor>
     <description><![CDATA[
-        Automatically switches the input method (IME) while typing SQL in DataGrip.<br>
-        Cursor enters a string literal ('...'), line comment (--) or block comment (/* */) → switches to Chinese (Microsoft Pinyin).<br>
-        Cursor leaves those zones → switches to English (US keyboard).<br>
-        Also provides a status-bar indicator and a toggle action (default Alt+Shift+I).
+        Automatically switches the Windows input method (IME) while editing SQL in DataGrip and JetBrains IDEs.<br><br>
+        <ul>
+            <li><b>Smart Chinese Zones:</b> Enters Chinese mode (Microsoft Pinyin) when the caret moves inside SQL string literals (<code>'...'</code>, optional <code>"..."</code>), line comments (<code>--</code>, MySQL <code>#</code>), or block comments (<code>/* ... */</code>).</li>
+            <li><b>Edge-Triggered Auto English:</b> Switches back to English upon leaving those zones while respecting manual Shift / Ctrl+Space overrides inside or outside zones.</li>
+            <li><b>Non-Blocking &amp; Layout-Preserving:</b> Runs Win32 Panama FFI asynchronously off the UI thread without changing the Windows keyboard layout or interrupting active Pinyin composition.</li>
+            <li><b>Status-Bar Indicator &amp; Shortcut:</b> Click the status-bar widget (or press <code>Alt+Shift+I</code>) to toggle anytime; <code>Shift+Click</code> the widget to pause/resume auto-switching.</li>
+        </ul>
     ]]></description>
+    <change-notes><![CDATA[
+        <b>1.2.0</b>
+        <ul>
+            <li>Fix status-bar widget click-to-toggle (left-click toggles Chinese/English; Shift+click pauses/resumes auto-switching).</li>
+            <li>Move Win32 key simulation onto a dedicated background thread so typing on the UI thread never freezes.</li>
+            <li>Rewrite SQL zone analyzer as a stateful scanner supporting backslash escapes (<code>\'</code>, <code>\\</code>), MySQL <code>#</code> comments, optional double-quoted strings, and immune to false block comments from <code>'/*'</code> or <code>-- /*</code>.</li>
+            <li>Make zone-exit switching strictly edge-triggered, ignore single-line search fields, and filter non-SQL files by default.</li>
+            <li>Add manual toggle-key selection (Auto / Ctrl+Space / Shift), plugin icons, JUnit tests, and open ended IDE build compatibility.</li>
+        </ul>
+    ]]></change-notes>
 
     <depends>com.intellij.modules.platform</depends>
 
@@ -31,7 +44,7 @@
         <action id="ZcodeToggleIme"
                 class="com.zcode.imeswitcher.ToggleImeAction"
                 text="Toggle Chinese/English IME"
-                description="Switch between Chinese (Microsoft Pinyin) and English (US keyboard)">
+                description="Switch between Chinese (Microsoft Pinyin) and English mode">
             <keyboard-shortcut keymap="$default" first-keystroke="alt shift I"/>
         </action>
     </actions>
