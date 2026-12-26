@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/logo.png" alt="IME Auto Switcher logo" width="116" height="116" />
+<img src="https://cdn.jsdelivr.net/gh/Superse666/datagrip-ime-switcher@main/docs/assets/logo.webp" alt="IME Auto Switcher logo" width="116" height="116" />
 
 <h1>IME Auto Switcher</h1>
 
@@ -32,7 +32,7 @@
 ## 工作效果示意
 
 <div align="center">
-  <img src="docs/assets/sql-demo.svg" alt="DataGrip SQL 词法状态机与输入法切换示意" width="94%">
+  <img src="https://cdn.jsdelivr.net/gh/Superse666/datagrip-ime-switcher@main/docs/assets/sql-demo.svg" alt="DataGrip SQL 词法状态机与输入法切换示意" width="94%">
 </div>
 
 ## 功能特性
