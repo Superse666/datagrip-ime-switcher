@@ -1,10 +1,39 @@
-# IME Auto Switcher (datagrip-ime-switcher)
+<div align="center">
 
-[![Build Plugin](https://github.com/Superse666/datagrip-ime-switcher/actions/workflows/build.yml/badge.svg)](https://github.com/Superse666/datagrip-ime-switcher/actions/workflows/build.yml)
+<img src="docs/assets/logo.png" alt="IME Auto Switcher logo" width="116" height="116" />
+
+<h1>IME Auto Switcher</h1>
+
+<p><strong>DataGrip / JetBrains SQL 编辑器中英文输入法自动切换插件</strong></p>
+<p><sub>Kotlin · IntelliJ Platform 262+ · JDK 25 Panama FFI · Edge-Triggered SQL Lexer</sub></p>
+
+[![Build Plugin](https://img.shields.io/github/actions/workflow/status/Superse666/datagrip-ime-switcher/build.yml?style=flat-square&label=Build%20Plugin)](https://github.com/Superse666/datagrip-ime-switcher/actions/workflows/build.yml)
+[![Release](https://img.shields.io/github/v/release/Superse666/datagrip-ime-switcher?style=flat-square&color=0F766E&label=Release)](https://github.com/Superse666/datagrip-ime-switcher/releases/latest)
+![Platform](https://img.shields.io/badge/DataGrip-2026.2%2B-111315?style=flat-square)
+![OS](https://img.shields.io/badge/OS-Windows%2010%2F11-0EA5E9?style=flat-square)
+[![License](https://img.shields.io/github/license/Superse666/datagrip-ime-switcher?style=flat-square&color=4A5058)](LICENSE)
+
+<p>
+  <a href="#工作效果示意">工作示意</a> ·
+  <a href="#功能特性">功能特性</a> ·
+  <a href="#安装">安装指南</a> ·
+  <a href="#实现原理">实现原理</a> ·
+  <a href="#english">English</a>
+</p>
+
+</div>
+
+---
 
 一个运行在 DataGrip（及其他 JetBrains IDE）上的输入法自动切换插件：写 SQL 时，光标进入字符串或注释自动切中文，移出自动切英文；停留在区域内或外部期间始终尊重手动切换。
 
 > An IME auto-switching plugin for DataGrip / JetBrains IDEs. Moving the caret into a string literal or comment switches to Chinese (Microsoft Pinyin); leaving switches back to English while always respecting manual overrides. Windows only. [English](#english)
+
+## 工作效果示意
+
+<div align="center">
+  <img src="docs/assets/sql-demo.svg" alt="DataGrip SQL 词法状态机与输入法切换示意" width="94%">
+</div>
 
 ## 功能特性
 
